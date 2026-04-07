@@ -1,0 +1,415 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { VSBuffer } from '../../../../base/common/buffer.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
+import { Disposable } from '../../../../base/common/lifecycle.js';
+import { Mutable } from '../../../../base/common/types.js';
+import { URI } from '../../../../base/common/uri.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
+import { ILogService } from '../../../../platform/log/common/log.js';
+import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { ITextEditorService } from '../../../services/textfile/common/textEditorService.js';
+import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
+import { equals } from '../../../../base/common/objects.js';
+import { IRange } from '../../../../editor/common/core/range.js';
+import { JSONVisitor, visit } from '../../../../base/common/json.js';
+import { ITextModel } from '../../../../editor/common/model.js';
+import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
+import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
+import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
+import { SnippetController2 } from '../../../../editor/contrib/snippet/browser/snippetController2.js';
+import { ConfigureLanguageModelsOptions, ILanguageModelsConfigurationService, ILanguageModelsProviderGroup } from '../common/languageModelsConfiguration.js';
+import { IJSONContributionRegistry, Extensions as JSONExtensions } from '../../../../platform/jsonschemas/common/jsonContributionRegistry.js';
+import { Registry } from '../../../../platform/registry/common/platform.js';
+import { IWorkbenchContribution } from '../../../common/contributions.js';
+import { ILanguageModelsService } from '../common/languageModels.js';
+import { IJSONSchema } from '../../../../base/common/jsonSchema.js';
+
+type LanguageModelsProviderGroups = Mutable<ILanguageModelsProviderGroup>[];
+
+/**
+ * chatLanguageModels.json이 존재하지 않을 때 자동 생성되는 기본 설정입니다.
+ * OpenAI와 Anthropic의 대표 모델을 미리 등록해 두며, API 키는 사용자가 직접 입력해야 합니다.
+ * 모델 목록은 최신 안정 릴리즈 기준으로 구성되어 있습니다.
+ */
+const DEFAULT_LANGUAGE_MODELS_CONFIGURATION: LanguageModelsProviderGroups = [
+	{
+		vendor: 'openai',
+		name: 'OpenAI',
+		models: ['gpt-4o', 'gpt-4o-mini', 'o3-mini'],
+	},
+	{
+		vendor: 'anthropic',
+		name: 'Anthropic',
+		models: ['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-3-5-haiku-latest'],
+	},
+	{
+		vendor: 'vllm',
+		name: 'vLLM',
+		baseUrl: 'http://10.10.41.160:8080',
+		apiKey: '1234',
+		models: ['CEN-35B'],
+		defaultModel: 'CEN-35B',
+		endpointVersion: 'v1',
+	},
+];
+
+export class LanguageModelsConfigurationService extends Disposable implements ILanguageModelsConfigurationService {
+
+	declare _serviceBrand: undefined;
+
+	private readonly modelsConfigurationFile: URI;
+	get configurationFile(): URI { return this.modelsConfigurationFile; }
+
+	private readonly _onDidChangeLanguageModelGroups = this._register(new Emitter<readonly ILanguageModelsProviderGroup[]>());
+	readonly onDidChangeLanguageModelGroups: Event<readonly ILanguageModelsProviderGroup[]> = this._onDidChangeLanguageModelGroups.event;
+
+	private languageModelsProviderGroups: LanguageModelsProviderGroups = [];
+
+	constructor(
+		@IFileService private readonly fileService: IFileService,
+		@ITextFileService private readonly textFileService: ITextFileService,
+		@ITextModelService private readonly textModelService: ITextModelService,
+		@IEditorService private readonly editorService: IEditorService,
+		@ITextEditorService private readonly textEditorService: ITextEditorService,
+		@IUserDataProfileService userDataProfileService: IUserDataProfileService,
+		@IUriIdentityService uriIdentityService: IUriIdentityService,
+		@ILogService private readonly logService: ILogService,
+	) {
+		super();
+		this.modelsConfigurationFile = uriIdentityService.extUri.joinPath(userDataProfileService.currentProfile.location, 'chatLanguageModels.json');
+		this.logService.info(`[ConfigSvc] constructor - configFile=${this.modelsConfigurationFile.fsPath}`);
+		this.updateLanguageModelsConfiguration();
+		this._register(fileService.watch(this.modelsConfigurationFile));
+		this._register(fileService.onDidFilesChange(e => {
+			if (e.contains(this.modelsConfigurationFile)) {
+				this.logService.info('[ConfigSvc] config file changed on disk, reloading...');
+				this.updateLanguageModelsConfiguration();
+			}
+		}));
+	}
+
+	private setLanguageModelsConfiguration(languageModelsConfiguration: LanguageModelsProviderGroups): void {
+		const changedGroups: ILanguageModelsProviderGroup[] = [];
+		const oldGroupMap = new Map(this.languageModelsProviderGroups.map(g => [`${g.vendor}:${g.name}`, g]));
+		const newGroupMap = new Map(languageModelsConfiguration.map(g => [`${g.vendor}:${g.name}`, g]));
+
+		// Find added or modified groups
+		for (const [key, newGroup] of newGroupMap) {
+			const oldGroup = oldGroupMap.get(key);
+			if (!oldGroup || !equals(oldGroup, newGroup)) {
+				changedGroups.push(newGroup);
+			}
+		}
+
+		// Find removed groups
+		for (const [key, oldGroup] of oldGroupMap) {
+			if (!newGroupMap.has(key)) {
+				changedGroups.push(oldGroup);
+			}
+		}
+
+		this.languageModelsProviderGroups = languageModelsConfiguration;
+		this.logService.info(`[ConfigSvc] setLanguageModelsConfiguration: total=${languageModelsConfiguration.length}, changed=${changedGroups.length}, groups=[${languageModelsConfiguration.map(g => `${g.vendor}:${g.name}`).join(', ')}]`);
+		if (changedGroups.length > 0) {
+			this.logService.info(`[ConfigSvc] firing onDidChangeLanguageModelGroups for: [${changedGroups.map(g => `${g.vendor}:${g.name}`).join(', ')}]`);
+			this._onDidChangeLanguageModelGroups.fire(changedGroups);
+		}
+	}
+
+	private async updateLanguageModelsConfiguration(): Promise<void> {
+		this.logService.info('[ConfigSvc] updateLanguageModelsConfiguration start');
+		const languageModelsProviderGroups = await this.withLanguageModelsProviderGroups();
+		this.logService.info(`[ConfigSvc] updateLanguageModelsConfiguration done, loaded ${languageModelsProviderGroups.length} groups`);
+		this.setLanguageModelsConfiguration(languageModelsProviderGroups);
+	}
+
+	getLanguageModelsProviderGroups(): readonly ILanguageModelsProviderGroup[] {
+		return this.languageModelsProviderGroups;
+	}
+
+	async addLanguageModelsProviderGroup(toAdd: ILanguageModelsProviderGroup): Promise<ILanguageModelsProviderGroup> {
+		await this.withLanguageModelsProviderGroups(async languageModelsProviderGroups => {
+			if (languageModelsProviderGroups.some(({ name, vendor }) => name === toAdd.name && vendor === toAdd.vendor)) {
+				throw new Error(`Language model group with name ${toAdd.name} already exists for vendor ${toAdd.vendor}`);
+			}
+			languageModelsProviderGroups.push(toAdd);
+			return languageModelsProviderGroups;
+		});
+
+		await this.updateLanguageModelsConfiguration();
+		const result = this.getLanguageModelsProviderGroups().find(group => group.name === toAdd.name && group.vendor === toAdd.vendor);
+		if (!result) {
+			throw new Error(`Language model group with name ${toAdd.name} not found for vendor ${toAdd.vendor}`);
+		}
+		return result;
+	}
+
+	async updateLanguageModelsProviderGroup(from: ILanguageModelsProviderGroup, to: ILanguageModelsProviderGroup): Promise<ILanguageModelsProviderGroup> {
+		await this.withLanguageModelsProviderGroups(async languageModelsProviderGroups => {
+			const result: LanguageModelsProviderGroups = [];
+			for (const group of languageModelsProviderGroups) {
+				if (group.name === from.name && group.vendor === from.vendor) {
+					result.push(to);
+				} else {
+					result.push(group);
+				}
+			}
+			return result;
+		});
+
+		await this.updateLanguageModelsConfiguration();
+		const result = this.getLanguageModelsProviderGroups().find(group => group.name === to.name && group.vendor === to.vendor);
+		if (!result) {
+			throw new Error(`Language model group with name ${to.name} not found for vendor ${to.vendor}`);
+		}
+		return result;
+	}
+
+	async removeLanguageModelsProviderGroup(toRemove: ILanguageModelsProviderGroup): Promise<void> {
+		await this.withLanguageModelsProviderGroups(async languageModelsProviderGroups => {
+			const result: LanguageModelsProviderGroups = [];
+			for (const group of languageModelsProviderGroups) {
+				if (group.name === toRemove.name && group.vendor === toRemove.vendor) {
+					continue;
+				}
+				result.push(group);
+			}
+			return result;
+		});
+		await this.updateLanguageModelsConfiguration();
+	}
+
+	async configureLanguageModels(options?: ConfigureLanguageModelsOptions): Promise<void> {
+		const editor = await this.editorService.openEditor(this.textEditorService.createTextEditor({ resource: this.modelsConfigurationFile }));
+		if (!editor || !options?.group) {
+			return;
+		}
+
+		const codeEditor = getCodeEditor(editor.getControl());
+		if (!codeEditor) {
+			return;
+		}
+
+		if (!options.group.range) {
+			return;
+		}
+
+		if (options.snippet) {
+			// Insert snippet at the end of the last property line (before the closing brace line), with comma prepended
+			const model = codeEditor.getModel();
+			if (!model) {
+				return;
+			}
+			const lastPropertyLine = options.group.range.endLineNumber - 1;
+			const lastPropertyLineLength = model.getLineLength(lastPropertyLine);
+			const insertPosition = { lineNumber: lastPropertyLine, column: lastPropertyLineLength + 1 };
+			codeEditor.setPosition(insertPosition);
+			codeEditor.revealPositionNearTop(insertPosition);
+			codeEditor.focus();
+			SnippetController2.get(codeEditor)?.insert(',\n' + options.snippet);
+		} else {
+			const position = { lineNumber: options.group.range.startLineNumber, column: options.group.range.startColumn };
+			codeEditor.setPosition(position);
+			codeEditor.revealPositionNearTop(position);
+			codeEditor.focus();
+		}
+	}
+
+	private async withLanguageModelsProviderGroups(update?: (languageModelsProviderGroups: LanguageModelsProviderGroups) => Promise<LanguageModelsProviderGroups>): Promise<LanguageModelsProviderGroups> {
+		const exists = await this.fileService.exists(this.modelsConfigurationFile);
+		if (!exists) {
+			await this.fileService.writeFile(this.modelsConfigurationFile, VSBuffer.fromString(JSON.stringify(DEFAULT_LANGUAGE_MODELS_CONFIGURATION, undefined, '\t')));
+		}
+		const ref = await this.textModelService.createModelReference(this.modelsConfigurationFile);
+		const model = ref.object.textEditorModel;
+		try {
+			let languageModelsProviderGroups = parseLanguageModelsProviderGroups(model);
+
+			// 기본 설정에 있는 vendor:name 조합이 파일에 없으면 자동 추가
+			const existingKeys = new Set(languageModelsProviderGroups.map(g => `${g.vendor}:${g.name}`));
+			const missingDefaults = DEFAULT_LANGUAGE_MODELS_CONFIGURATION.filter(
+				d => !existingKeys.has(`${d.vendor}:${d.name}`)
+			);
+			if (missingDefaults.length > 0) {
+				this.logService.info(`[ConfigSvc] Syncing missing default groups: [${missingDefaults.map(d => `${d.vendor}:${d.name}`).join(', ')}]`);
+				languageModelsProviderGroups.push(...missingDefaults);
+				for (const group of languageModelsProviderGroups) {
+					delete group.range;
+				}
+				model.setValue(JSON.stringify(languageModelsProviderGroups, undefined, '\t'));
+				await this.textFileService.save(this.modelsConfigurationFile);
+				// range 정보를 다시 얻기 위해 재파싱
+				languageModelsProviderGroups = parseLanguageModelsProviderGroups(model);
+			}
+
+			if (!update) {
+				return languageModelsProviderGroups;
+			}
+			const updatedLanguageModelsProviderGroups = await update(languageModelsProviderGroups);
+			for (const group of updatedLanguageModelsProviderGroups) {
+				delete group.range;
+			}
+			model.setValue(JSON.stringify(updatedLanguageModelsProviderGroups, undefined, '\t'));
+			await this.textFileService.save(this.modelsConfigurationFile);
+			return updatedLanguageModelsProviderGroups;
+		} finally {
+			ref.dispose();
+		}
+	}
+}
+
+export function parseLanguageModelsProviderGroups(model: ITextModel): LanguageModelsProviderGroups {
+	const configuration: LanguageModelsProviderGroups = [];
+	let currentProperty: string | null = null;
+	let currentParent: unknown = configuration;
+	const previousParents: unknown[] = [];
+
+	function onValue(value: unknown, offset: number, length: number) {
+		if (Array.isArray(currentParent)) {
+			(currentParent as unknown[]).push(value);
+		} else if (currentProperty !== null) {
+			(currentParent as Record<string, unknown>)[currentProperty] = value;
+		}
+	}
+
+	const visitor: JSONVisitor = {
+		onObjectBegin: (offset: number, length: number) => {
+			const object: Record<string, unknown> & { range?: IRange } = {};
+			if (previousParents.length === 1 && Array.isArray(currentParent)) {
+				const start = model.getPositionAt(offset);
+				const end = model.getPositionAt(offset + length);
+				object.range = {
+					startLineNumber: start.lineNumber,
+					startColumn: start.column,
+					endLineNumber: end.lineNumber,
+					endColumn: end.column
+				};
+			}
+			onValue(object, offset, length);
+			previousParents.push(currentParent);
+			currentParent = object;
+			currentProperty = null;
+		},
+		onObjectProperty: (name: string, offset: number, length: number) => {
+			currentProperty = name;
+		},
+		onObjectEnd: (offset: number, length: number) => {
+			const parent = currentParent as Record<string, unknown> & { range?: IRange; _parentConfigurationRange?: Mutable<IRange> };
+			if (parent.range) {
+				const end = model.getPositionAt(offset + length);
+				parent.range = {
+					startLineNumber: parent.range.startLineNumber,
+					startColumn: parent.range.startColumn,
+					endLineNumber: end.lineNumber,
+					endColumn: end.column
+				};
+			}
+			if (parent._parentConfigurationRange) {
+				const end = model.getPositionAt(offset + length);
+				parent._parentConfigurationRange.endLineNumber = end.lineNumber;
+				parent._parentConfigurationRange.endColumn = end.column;
+				delete parent._parentConfigurationRange;
+			}
+			currentParent = previousParents.pop();
+		},
+		onArrayBegin: (offset: number, length: number) => {
+			if (currentParent === configuration && previousParents.length === 0) {
+				previousParents.push(currentParent);
+				currentProperty = null;
+				return;
+			}
+			const array: unknown[] = [];
+			onValue(array, offset, length);
+			previousParents.push(currentParent);
+			currentParent = array;
+			currentProperty = null;
+		},
+		onArrayEnd: (offset: number, length: number) => {
+			const parent = currentParent as { _parentConfigurationRange?: Mutable<IRange> };
+			if (parent._parentConfigurationRange) {
+				const end = model.getPositionAt(offset + length);
+				parent._parentConfigurationRange.endLineNumber = end.lineNumber;
+				parent._parentConfigurationRange.endColumn = end.column;
+				delete parent._parentConfigurationRange;
+			}
+			currentParent = previousParents.pop();
+		},
+		onLiteralValue: (value: unknown, offset: number, length: number) => {
+			onValue(value, offset, length);
+		},
+	};
+	visit(model.getValue(), visitor);
+	return configuration;
+}
+
+const languageModelsSchemaId = 'vscode://schemas/language-models';
+
+export class ChatLanguageModelsDataContribution extends Disposable implements IWorkbenchContribution {
+
+	static readonly ID = 'workbench.contrib.chatLanguageModelsData';
+
+	constructor(
+		@ILanguageModelsService private readonly languageModelsService: ILanguageModelsService,
+		@ILanguageModelsConfigurationService languageModelsConfigurationService: ILanguageModelsConfigurationService,
+	) {
+		super();
+		const registry = Registry.as<IJSONContributionRegistry>(JSONExtensions.JSONContribution);
+		this._register(registry.registerSchemaAssociation(languageModelsSchemaId, languageModelsConfigurationService.configurationFile.toString()));
+
+		this.updateSchema(registry);
+		this._register(this.languageModelsService.onDidChangeLanguageModels(() => this.updateSchema(registry)));
+	}
+
+	private updateSchema(registry: IJSONContributionRegistry): void {
+		const vendors = this.languageModelsService.getVendors();
+
+		// Cursor Style UI - Add custom vendors for menu-based registration
+		const customVendors = ['openai', 'anthropic', 'sonnet', 'vllm'];
+		const allVendorNames = Array.from(new Set([...vendors.map(v => v.vendor), ...customVendors]));
+
+		const customConfigurationSchema: IJSONSchema = {
+			type: 'object',
+			required: ['baseUrl', 'models'],
+			properties: {
+				displayName: { type: 'string', description: 'Display name shown in the model picker' },
+				baseUrl: { type: 'string', description: 'Base URL for the API endpoint (e.g. https://api.openai.com/v1)' },
+				apiKey: { type: 'string', secret: true, description: 'API key for authentication (stored securely)' } as IJSONSchema,
+				defaultModel: { type: 'string', description: 'Default model to use when none is specified' },
+				models: { type: 'array', items: { type: 'string' }, description: 'List of model IDs available from this provider' },
+				endpointVersion: { type: 'string', enum: ['v1', 'v3'], default: 'v3', description: 'API endpoint version (v3 recommended for vLLM)' }
+			}
+		};
+
+		const schema: IJSONSchema = {
+			type: 'array',
+			items: {
+				properties: {
+					vendor: {
+						type: 'string',
+						enum: allVendorNames
+					},
+					name: { type: 'string' }
+				},
+				allOf: allVendorNames.map(vendorName => {
+					const vendor = vendors.find(v => v.vendor === vendorName);
+					return {
+						if: {
+							properties: {
+								vendor: { const: vendorName }
+							}
+						},
+						then: vendor?.configuration || customConfigurationSchema
+					};
+				}),
+				required: ['vendor', 'name']
+			}
+		};
+
+		registry.registerSchema(languageModelsSchemaId, schema);
+	}
+}
